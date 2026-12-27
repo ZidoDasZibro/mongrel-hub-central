@@ -74,15 +74,10 @@ python main.py
 
 ## How clients connect
 
-No update to this repo or the client repo is required.
+The hosted central hub runs at **`https://mongrel-hub-central.fly.dev`** and is built directly into the Mongrel Hub client—users do not need to enter a URL manually.
 
-1. Note the hub URL (example: `http://192.168.1.10:8001` or a public host).
-2. On each Mongrel Hub client, open the **Config** tab and set:
-   - Central hub URL
-   - Hub key (if you set `MONGREL_HUB_KEY`)
-3. Or set the same values as environment variables on the client:
-   - `MONGREL_CENTRAL_HUB`
-   - `MONGREL_HUB_KEY`
+- If `MONGREL_HUB_KEY` is set on the server, configure the matching Hub key on the client (or via `MONGREL_HUB_KEY`).
+- To point a client at a self-hosted instance instead, override it with the `MONGREL_CENTRAL_HUB` environment variable.
 
 Clients fall back to local data if this hub is unreachable.
 
