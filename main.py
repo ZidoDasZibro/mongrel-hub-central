@@ -8,7 +8,9 @@ from pathlib import Path
 import time
 from collections import defaultdict
 
-app = FastAPI(title="Mongrel Hub Central", version="0.6.0")
+app = FastAPI(title="Mongrel Hub Central", version="0.7.0")
+import org_auth
+app.include_router(org_auth.router)
 
 DATA_DIR = Path(os.getenv("MONGREL_DATA", "data"))
 DATA_DIR.mkdir(exist_ok=True)
@@ -54,7 +56,7 @@ SNARES = load_json(SNARES_FILE, [])
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "0.6.0", "inventory": len(INVENTORY), "telemetry": len(SHARED_TELEMETRY), "wanted": len(WANTED), "ops": len(OPS), "snares": len(SNARES)}
+    return {"status": "ok", "version": "0.7.0", "inventory": len(INVENTORY), "telemetry": len(SHARED_TELEMETRY), "wanted": len(WANTED), "ops": len(OPS), "snares": len(SNARES)}
 
 @app.post("/api/inventory/scan")
 async def scan_inventory(
@@ -247,7 +249,7 @@ async def add_snare(
 async def root():
     return {
         "app": "Mongrel Hub Central",
-        "version": "0.6.0",
+        "version": "0.7.0",
         "note": "Slim data hub. Inventory + telemetry + wanted + ops + snare lanes. Optional X-Hub-Key. Rate limited.",
         "endpoints": ["/health", "/api/inventory/org", "/api/inventory/search", "/api/telemetry", "/api/wanted", "/api/ops", "/api/snares", "/api/groups", "/api/beacons"]
     }
