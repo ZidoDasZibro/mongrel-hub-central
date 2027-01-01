@@ -19,3 +19,10 @@ primary_region = 'fra'
   memory = '1gb'
   cpu_kind = 'shared'
   cpus = 1
+
+[env]
+  MONGREL_CENTRAL_DATA = '/data'
+
+[mounts]
+  source = 'central_data'
+  destination = '/data'
