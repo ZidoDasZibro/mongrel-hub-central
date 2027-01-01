@@ -2,11 +2,13 @@ from fastapi import FastAPI, Body, Header, HTTPException, Request
 from typing import Dict, Any, Optional
 import json
 import os
+import secrets
+import threading
 from pathlib import Path
 import time
 from collections import defaultdict
 
-app = FastAPI(title="Mongrel Hub Central", version="0.5.0")
+app = FastAPI(title="Mongrel Hub Central", version="0.6.0")
 
 DATA_DIR = Path(os.getenv("MONGREL_DATA", "data"))
 DATA_DIR.mkdir(exist_ok=True)
@@ -52,7 +54,7 @@ SNARES = load_json(SNARES_FILE, [])
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "0.5.0", "inventory": len(INVENTORY), "telemetry": len(SHARED_TELEMETRY), "wanted": len(WANTED), "ops": len(OPS), "snares": len(SNARES)}
+    return {"status": "ok", "version": "0.6.0", "inventory": len(INVENTORY), "telemetry": len(SHARED_TELEMETRY), "wanted": len(WANTED), "ops": len(OPS), "snares": len(SNARES)}
 
 @app.post("/api/inventory/scan")
 async def scan_inventory(
@@ -103,6 +105,7 @@ async def push_telemetry(
     member_id: str = Body(...),
     member_name: Optional[str] = Body(None),
     data: Dict[str, Any] = Body(...),
+    group: Optional[str] = Body(None),
     x_hub_key: Optional[str] = Header(None)
 ):
     check_rate(request)
@@ -113,13 +116,65 @@ async def push_telemetry(
         "timestamp": time.time(),
         "data": data
     }
+    if group:
+        snapshot["group"] = str(group).strip().upper()[:12]
     SHARED_TELEMETRY[member_id] = snapshot
     save_json(TELEMETRY_FILE, SHARED_TELEMETRY)
     return {"ok": True, "members": len(SHARED_TELEMETRY)}
 
+def _group_member_keys(group: str):
+    """Casefolded member names of a group, or None if the group is unknown."""
+    with _groups_lock:
+        g = _load_groups().get(str(group or "").strip().upper())
+    if g is None:
+        return None
+    return {str(m).casefold() for m in (g.get("members") or [])}
+
+
+def _telemetry_members(group: Optional[str] = None):
+    members = list(SHARED_TELEMETRY.values())
+    if group is None or not str(group).strip():
+        return members, None
+    keys = _group_member_keys(group)
+    if keys is None:
+        return [], False
+    code = str(group).strip().upper()
+    kept = [m for m in members
+            if str(m.get("group") or "").upper() == code
+            or str(m.get("member_name") or "").casefold() in keys
+            or str(m.get("member_id") or "").casefold() in keys]
+    return kept, True
+
+
 @app.get("/api/telemetry")
-async def get_telemetry():
-    return {"members": list(SHARED_TELEMETRY.values()), "total": len(SHARED_TELEMETRY)}
+async def get_telemetry(group: Optional[str] = None):
+    members, known = _telemetry_members(group)
+    result = {"members": members, "total": len(members)}
+    if known is not None:
+        result.update({"group": group.strip().upper(), "group_known": known})
+    return result
+
+
+@app.get("/api/live-map/live")
+async def live_map(group: Optional[str] = None):
+    """Live member positions (same data as /api/telemetry), optionally limited to one OP group."""
+    members, known = _telemetry_members(group)
+    out = []
+    for m in members:
+        data = m.get("data") or {}
+        loc = data.get("location") or {}
+        ship = data.get("ship") or {}
+        out.append({
+            "id": m.get("member_id"), "name": m.get("member_name"),
+            "x": loc.get("x"), "y": loc.get("y"), "z": loc.get("z"),
+            "system": loc.get("system"), "body": loc.get("body"),
+            "ship": ship.get("name"), "speed": ship.get("speed"),
+            "timestamp": m.get("timestamp"), "group": m.get("group"), "source": "hub",
+        })
+    result = {"members": out, "total_members": len(out), "source": "hub"}
+    if known is not None:
+        result.update({"group": group.strip().upper(), "group_known": known})
+    return result
 
 @app.get("/api/telemetry/{member_id}")
 async def get_member_telemetry(member_id: str):
@@ -192,10 +247,206 @@ async def add_snare(
 async def root():
     return {
         "app": "Mongrel Hub Central",
-        "version": "0.5.0",
+        "version": "0.6.0",
         "note": "Slim data hub. Inventory + telemetry + wanted + ops + snare lanes. Optional X-Hub-Key. Rate limited.",
-        "endpoints": ["/health", "/api/inventory/org", "/api/inventory/search", "/api/telemetry", "/api/wanted", "/api/ops", "/api/snares"]
+        "endpoints": ["/health", "/api/inventory/org", "/api/inventory/search", "/api/telemetry", "/api/wanted", "/api/ops", "/api/snares", "/api/groups", "/api/beacons"]
     }
+
+
+# ---------------------------------------------------------------------------
+# OP groups and group beacons (shared by every client in a group)
+# ---------------------------------------------------------------------------
+GROUPS_FILE = DATA_DIR / "groups.json"
+BEACONS_FILE = DATA_DIR / "beacons.json"
+CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no ambiguous 0/O, 1/I/L
+BEACON_KINDS = {"medic", "fuel", "backup", "danger", "custom"}
+_groups_lock = threading.RLock()
+_beacons_lock = threading.RLock()
+
+
+def save_json(path: Path, data):  # atomic replace
+    tmp = path.with_name("." + path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    os.replace(tmp, path)
+
+
+def _load_groups() -> Dict[str, dict]:
+    data = load_json(GROUPS_FILE, {})
+    groups = data.get("groups", data) if isinstance(data, dict) else {}
+    return {str(k).upper(): v for k, v in groups.items() if isinstance(v, dict)} if isinstance(groups, dict) else {}
+
+
+def _save_groups(groups):
+    save_json(GROUPS_FILE, {"groups": groups})
+
+
+def _req_name(value, field):
+    name = str(value or "").strip()
+    if not name:
+        raise HTTPException(400, f"{field} is required")
+    return name[:80]
+
+
+def _new_code(existing):
+    for _ in range(1000):
+        code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(5))
+        if code not in existing:
+            return code
+    raise HTTPException(503, "Could not allocate a unique group code")
+
+
+@app.post("/api/groups/create")
+async def groups_create(request: Request, payload: Dict[str, Any] = Body(...), x_hub_key: Optional[str] = Header(None)):
+    check_rate(request)
+    check_key(x_hub_key)
+    name = _req_name(payload.get("name"), "name")
+    leader = _req_name(payload.get("leader"), "leader")
+    with _groups_lock:
+        groups = _load_groups()
+        code = _new_code(groups)
+        group = {"code": code, "name": name, "leader": leader, "members": [leader],
+                 "private": True, "created_at": time.time()}
+        groups[code] = group
+        _save_groups(groups)
+    return {"created": True, "code": code, "group": group, "source": "central"}
+
+
+@app.post("/api/groups/join")
+async def groups_join(request: Request, payload: Dict[str, Any] = Body(...), x_hub_key: Optional[str] = Header(None)):
+    check_rate(request)
+    check_key(x_hub_key)
+    code = str(payload.get("code") or "").strip().upper()
+    member = _req_name(payload.get("member"), "member")
+    with _groups_lock:
+        groups = _load_groups()
+        group = groups.get(code)
+        if group is None:
+            raise HTTPException(404, "Group not found")
+        members = list(group.get("members") or [])
+        if member.casefold() not in {str(m).casefold() for m in members}:
+            members.append(member)
+        group["members"] = members
+        _save_groups(groups)
+    return {"joined": True, "code": code, "group": group, "source": "central"}
+
+
+@app.post("/api/groups/leave")
+async def groups_leave(request: Request, payload: Dict[str, Any] = Body(...), x_hub_key: Optional[str] = Header(None)):
+    check_rate(request)
+    check_key(x_hub_key)
+    code = str(payload.get("code") or "").strip().upper()
+    member = _req_name(payload.get("member"), "member")
+    with _groups_lock:
+        groups = _load_groups()
+        group = groups.get(code)
+        if group is None:
+            raise HTTPException(404, "Group not found")
+        before = list(group.get("members") or [])
+        group["members"] = [m for m in before if str(m).casefold() != member.casefold()]
+        _save_groups(groups)
+    return {"left": len(group["members"]) != len(before), "code": code, "group": group, "source": "central"}
+
+
+@app.get("/api/groups/mine/{member}")
+async def groups_mine(member: str):
+    key = member.strip().casefold()
+    with _groups_lock:
+        groups = _load_groups()
+    mine = [g for g in groups.values() if key in {str(m).casefold() for m in (g.get("members") or [])}]
+    mine.sort(key=lambda g: g.get("created_at") or 0, reverse=True)
+    return {"member": member, "groups": mine, "count": len(mine), "source": "central"}
+
+
+@app.get("/api/groups/{code}")
+async def groups_get(code: str):
+    with _groups_lock:
+        group = _load_groups().get(code.strip().upper())
+    if group is None:
+        raise HTTPException(404, "Group not found")
+    return {**group, "source": "central"}
+
+
+def _load_beacons() -> list:
+    data = load_json(BEACONS_FILE, [])
+    if isinstance(data, dict):
+        data = data.get("beacons", [])
+    now = time.time()
+    return [b for b in data if isinstance(b, dict)
+            and (not isinstance(b.get("expires_at"), (int, float)) or b["expires_at"] > now)] if isinstance(data, list) else []
+
+
+def _num(value, field, default=0.0):
+    if value is None:
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise HTTPException(400, f"{field} must be a number")
+    if v != v or v in (float("inf"), float("-inf")):
+        raise HTTPException(400, f"{field} must be finite")
+    return v
+
+
+@app.get("/api/beacons/list")
+async def beacons_list(system: str = "", group: Optional[str] = None):
+    with _beacons_lock:
+        live = _load_beacons()
+        save_json(BEACONS_FILE, {"beacons": live})
+    if system:
+        live = [b for b in live if str(b.get("system") or "").casefold() == system.strip().casefold()]
+    result = {}
+    if group is not None and group.strip():
+        keys = _group_member_keys(group)
+        code = group.strip().upper()
+        if keys is None:
+            live = []
+        else:
+            live = [b for b in live if str(b.get("group") or "").upper() == code
+                    or str(b.get("creator") or "").casefold() in keys]
+        result.update({"group": code, "group_known": keys is not None})
+    live.sort(key=lambda b: b.get("created_at") or 0, reverse=True)
+    return {"beacons": live, "count": len(live), "kinds": sorted(BEACON_KINDS), "source": "central", **result}
+
+
+@app.post("/api/beacons/create")
+async def beacons_create(request: Request, payload: Dict[str, Any] = Body(...), x_hub_key: Optional[str] = Header(None)):
+    check_rate(request)
+    check_key(x_hub_key)
+    kind = str(payload.get("kind") or "custom").strip().lower()
+    if kind not in BEACON_KINDS:
+        raise HTTPException(400, "kind must be one of: " + ", ".join(sorted(BEACON_KINDS)))
+    ttl = _num(payload.get("ttl_s"), "ttl_s", 900.0)
+    if ttl <= 0 or ttl > 7 * 24 * 3600:
+        raise HTTPException(400, "ttl_s must be between 1 and 604800")
+    now = time.time()
+    beacon = {
+        "beacon_id": str(payload.get("beacon_id") or "").strip()[:32] or secrets.token_hex(6),
+        "kind": kind,
+        "x": _num(payload.get("x"), "x"), "y": _num(payload.get("y"), "y"), "z": _num(payload.get("z"), "z"),
+        "label": str(payload.get("label") or "").strip()[:120],
+        "system": str(payload.get("system") or "").strip()[:60],
+        "creator": (str(payload.get("creator") or payload.get("member") or "").strip()[:80]) or None,
+        "group": (str(payload.get("group") or "").strip().upper()[:12]) or None,
+        "ttl_s": ttl, "created_at": now, "expires_at": now + ttl,
+    }
+    with _beacons_lock:
+        beacons = [b for b in _load_beacons() if b.get("beacon_id") != beacon["beacon_id"]]
+        beacons.append(beacon)
+        save_json(BEACONS_FILE, {"beacons": beacons})
+    return {"created": True, "beacon": beacon, "source": "central"}
+
+
+@app.delete("/api/beacons/{beacon_id}")
+async def beacons_delete(beacon_id: str, request: Request, x_hub_key: Optional[str] = Header(None)):
+    check_rate(request)
+    check_key(x_hub_key)
+    with _beacons_lock:
+        beacons = _load_beacons()
+        kept = [b for b in beacons if b.get("beacon_id") != beacon_id]
+        if len(kept) == len(beacons):
+            raise HTTPException(404, "Beacon not found")
+        save_json(BEACONS_FILE, {"beacons": kept})
+    return {"deleted": True, "beacon_id": beacon_id, "source": "central"}
 
 if __name__ == "__main__":
     import uvicorn
