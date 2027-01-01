@@ -1,7 +1,7 @@
 # Mongrel Hub Central
 
 Slim data hub for the Mongrel Horde Star Citizen organization.  
-**Version 0.5.0**
+**Version 0.8.0**
 
 Stores and shares:
 - Inventory scans (who has what, where)
@@ -53,7 +53,9 @@ Listens on `0.0.0.0:8001`.
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `MONGREL_HUB_KEY` | (empty) | Require this value on all write endpoints via `X-Hub-Key` header |
-| `MONGREL_DATA` | `data/` | Directory for JSON files |
+| `MONGREL_CENTRAL_DATA` | (unset) | Directory for JSON files (preferred) |
+| `MONGREL_DATA` | `data/` | Legacy directory for JSON files, used if `MONGREL_CENTRAL_DATA` is unset |
+| `MONGREL_CENTRAL_FLUSH_INTERVAL` | `5` | Seconds between coalesced telemetry writes |
 | `MONGREL_HUB_RATE` | `30` | Requests per minute per IP |
 
 **Linux**
@@ -106,17 +108,63 @@ Write endpoints check rate limit and optional `X-Hub-Key`.
 
 ---
 
-## Data files
+## Data files and persistence
 
-Stored under `MONGREL_DATA` (default `data/`):
+All durable state is stored as JSON in one data directory, chosen in this order:
+`MONGREL_CENTRAL_DATA`, then the legacy `MONGREL_DATA`, then `data/`.
 
-- `org_inventory.json`
-- `shared_telemetry.json`
+- `org_inventory.json` (inventory scans)
+- `shared_telemetry.json` (latest telemetry snapshot per member)
 - `wanted_items.json`
 - `ops.json`
 - `snare_lanes.json`
+- `groups.json` (OP groups)
+- `beacons.json` (group beacons)
 
-Back these up if you care about persistence.
+Writes are atomic (temp file + rename). A corrupt file is moved aside as
+`<name>.corrupt-<timestamp>` and that category starts empty, so the hub still starts.
+Telemetry pushes are frequent, so their writes are coalesced: the newest snapshot is
+saved at most every `MONGREL_CENTRAL_FLUSH_INTERVAL` seconds (default 5) and on clean shutdown.
+
+Kept in memory only (lost on restart, by design): pending Discord logins and
+single-use login results (max 5 minutes), and per-IP rate-limit counters.
+
+### Hosted deployment (Fly.io)
+
+The hosted hub at https://mongrel-hub-central.fly.dev mounts a 1 GB Fly volume
+`central_data` (region `fra`) at `/data`, with `MONGREL_CENTRAL_DATA=/data` set in `fly.toml`.
+Data therefore survives deploys, restarts and machine auto-stop. The app runs on a
+single machine because a volume belongs to one machine; do not scale it out.
+
+### Wiping data (intentional reset)
+
+Run on the machine through SSH. Every wipe first copies the current files to
+`<data dir>/backups/<UTC timestamp>/`.
+
+```bash
+# Show what is stored
+fly ssh console -a mongrel-hub-central -C "python -m central_admin status"
+
+# Dry run: without --confirm nothing changes
+fly ssh console -a mongrel-hub-central -C "python -m central_admin wipe --category snares"
+
+# Wipe one category: inventory, telemetry, wanted, ops, snares, groups, beacons
+fly ssh console -a mongrel-hub-central -C "python -m central_admin wipe --category snares --confirm"
+
+# Wipe everything
+fly ssh console -a mongrel-hub-central -C "python -m central_admin wipe --category all --confirm"
+
+# List backups
+fly ssh console -a mongrel-hub-central -C "python -m central_admin backups"
+```
+
+The running server keeps its data in memory, so restart the machine after a wipe:
+
+```bash
+fly machine restart <machine id> -a mongrel-hub-central
+```
+
+There is no HTTP endpoint for wiping data.
 
 ---
 

@@ -8,12 +8,16 @@ from pathlib import Path
 import time
 from collections import defaultdict
 
-app = FastAPI(title="Mongrel Hub Central", version="0.7.0")
+VERSION = "0.8.0"
+app = FastAPI(title="Mongrel Hub Central", version=VERSION)
 import org_auth
 app.include_router(org_auth.router)
 
-DATA_DIR = Path(os.getenv("MONGREL_DATA", "data"))
-DATA_DIR.mkdir(exist_ok=True)
+import storage
+
+# One data dir for all durable state: MONGREL_CENTRAL_DATA, else legacy MONGREL_DATA, else ./data.
+# On Fly.io this is the mounted volume at /data.
+DATA_DIR = storage.data_dir()
 INVENTORY_FILE = DATA_DIR / "org_inventory.json"
 TELEMETRY_FILE = DATA_DIR / "shared_telemetry.json"
 HUB_KEY = os.getenv("MONGREL_HUB_KEY", "")
@@ -22,15 +26,10 @@ RATE_LIMIT = int(os.getenv("MONGREL_HUB_RATE", "30"))
 rate_counts = defaultdict(list)
 
 def load_json(path: Path, default):
-    if path.exists():
-        try:
-            return json.loads(path.read_text())
-        except Exception:
-            pass
-    return default
+    return storage.load_json(path, default)
 
 def save_json(path: Path, data):
-    path.write_text(json.dumps(data, indent=2))
+    storage.atomic_write_json(path, data)
 
 def check_rate(request: Request):
     ip = request.client.host if request.client else "unknown"
@@ -56,7 +55,7 @@ SNARES = load_json(SNARES_FILE, [])
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "version": "0.7.0", "inventory": len(INVENTORY), "telemetry": len(SHARED_TELEMETRY), "wanted": len(WANTED), "ops": len(OPS), "snares": len(SNARES)}
+    return {"status": "ok", "version": VERSION, "inventory": len(INVENTORY), "telemetry": len(SHARED_TELEMETRY), "wanted": len(WANTED), "ops": len(OPS), "snares": len(SNARES)}
 
 @app.post("/api/inventory/scan")
 async def scan_inventory(
@@ -121,7 +120,8 @@ async def push_telemetry(
     if group:
         snapshot["group"] = str(group).strip().upper()[:12]
     SHARED_TELEMETRY[member_id] = snapshot
-    save_json(TELEMETRY_FILE, SHARED_TELEMETRY)
+    # Telemetry is high-frequency; coalesce writes (latest snapshot wins, flushed on shutdown).
+    storage.telemetry_writer.schedule(TELEMETRY_FILE, SHARED_TELEMETRY)
     return {"ok": True, "members": len(SHARED_TELEMETRY)}
 
 def _group_member_keys(group: str):
@@ -249,7 +249,7 @@ async def add_snare(
 async def root():
     return {
         "app": "Mongrel Hub Central",
-        "version": "0.7.0",
+        "version": VERSION,
         "note": "Slim data hub. Inventory + telemetry + wanted + ops + snare lanes. Optional X-Hub-Key. Rate limited.",
         "endpoints": ["/health", "/api/inventory/org", "/api/inventory/search", "/api/telemetry", "/api/wanted", "/api/ops", "/api/snares", "/api/groups", "/api/beacons"]
     }
@@ -266,10 +266,6 @@ _groups_lock = threading.RLock()
 _beacons_lock = threading.RLock()
 
 
-def save_json(path: Path, data):  # atomic replace
-    tmp = path.with_name("." + path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    os.replace(tmp, path)
 
 
 def _load_groups() -> Dict[str, dict]:
@@ -449,6 +445,11 @@ async def beacons_delete(beacon_id: str, request: Request, x_hub_key: Optional[s
             raise HTTPException(404, "Beacon not found")
         save_json(BEACONS_FILE, {"beacons": kept})
     return {"deleted": True, "beacon_id": beacon_id, "source": "central"}
+
+@app.on_event("shutdown")
+def _flush_pending_writes():
+    storage.telemetry_writer.flush()
+
 
 if __name__ == "__main__":
     import uvicorn
